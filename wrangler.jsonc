@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "brave-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "CHAINS", "class_name": "SyncChain" }]
+  },
+  // 免费套餐只支持 SQLite 存储的 Durable Object。
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SyncChain"] }],
+  "observability": { "enabled": true },
+  "vars": {
+    // 允许使用本服务器的同步链 ID，用逗号分隔。留空表示任何人都能用。
+    "ALLOWED_CLIENT_IDS": ""
+  }
+}
