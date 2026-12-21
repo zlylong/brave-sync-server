@@ -1,7 +1,7 @@
 // 针对正在运行的服务器做集成测试。先执行 npm run dev，再执行 npm test。
 // SYNC_URL 也可以指向原版 go-sync（同时设置 GO_SYNC=1），用来对照两者的行为。
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -123,7 +123,12 @@ test("rejects requests without a valid token", async () => {
   const other = generateKeyPairSync("ed25519");
   const forged = makeToken({ publicKey: keys.publicKey, privateKey: other.privateKey });
   const day = 24 * 60 * 60 * 1000;
+  // 低阶公钥配上标量为零的签名，不需要私钥。
+  const identity = Buffer.alloc(32);
+  identity[0] = 1;
+  const keyless = [Buffer.from(String(Date.now())), Buffer.concat([identity, Buffer.alloc(32)]), identity];
   for (const Authorization of [
+    `Bearer ${Buffer.from(keyless.map((part) => part.toString("hex")).join("|")).toString("base64")}`,
     "", "Bearer ", "Bearer !!!", `Basic ${makeToken(keys)}`, `Bearer ${forged}`,
     `Bearer ${makeToken(keys, Date.now() - day - 60_000)}`, `Bearer ${makeToken(keys, Date.now() + day + 60_000)}`,
   ]) {
@@ -308,6 +313,41 @@ test("accepts gzip and large entities", async () => {
   const entry = preference("big", { specifics: { preference: { name: "big", value } } });
   assert.equal((await chain.commit([entry], { gzip: true }))[0].responseType, SUCCESS);
   assert.equal((await chain.updateAll([PREFERENCE])).entries[0].specifics.preference.value, value);
+});
+
+test("limits the size of a request", workerOnly, async () => {
+  const chain = new Chain();
+  const status = async (message) => {
+    const body = Request.encode(Request.fromObject({ share: "", ...message })).finish();
+    return (await post(body, { Authorization: `Bearer ${makeToken(chain.keys)}` })).status;
+  };
+  const entries = Array.from({ length: 501 }, (_, i) => bookmark(String(i)));
+  assert.equal(await status({ messageContents: 1, commit: { entries, cacheGuid: "device-a" } }), 400);
+  const fromProgressMarker = Array.from({ length: 501 }, (_, i) => ({ dataTypeId: 40000 + i }));
+  assert.equal(await status({ messageContents: 2, getUpdates: { fromProgressMarker } }), 400);
+
+  const huge = bookmark("huge", { specifics: { encrypted: { keyName: "k", blob: "x".repeat(1_000_000) }, bookmark: {} } });
+  const results = await chain.commit([bookmark("a"), huge, bookmark("b")]);
+  assert.deepEqual(results.map((r) => r.responseType), [SUCCESS, INVALID_MESSAGE, SUCCESS]);
+  assert.equal((await chain.updateAll([BOOKMARK])).entries.length, 2);
+});
+
+test("accepts the deletion of an entity that is gone", workerOnly, async () => {
+  const gone = { idString: "gone", version: 7, deleted: true, specifics: { bookmark: {} } };
+  assert.equal((await new Chain().commit([gone]))[0].responseType, SUCCESS);
+});
+
+// npm run check 会另外启动一个开了白名单的服务器，并设置这两个变量。
+const allowlist = { skip: process.env.ALLOWLIST_URL ? false : "needs a server with an allowlist" };
+test("serves only the chains on the allowlist", allowlist, async () => {
+  const request = (keys) => fetch(`${process.env.ALLOWLIST_URL}/v2/command/`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${makeToken(keys)}` },
+    body: Request.encode(Request.fromObject({ share: "", messageContents: 2, getUpdates: {} })).finish(),
+  });
+  const privateKey = createPrivateKey(process.env.ALLOWLIST_KEY);
+  assert.equal((await request({ privateKey, publicKey: createPublicKey(privateKey) })).status, 200);
+  assert.equal((await request(generateKeyPairSync("ed25519"))).status, 401);
 });
 
 test("stores data types it does not know", workerOnly, async () => {

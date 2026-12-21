@@ -24,6 +24,9 @@ export async function authenticate(request: Request): Promise<string | null> {
   const timestamp = fromHex(match[1]!);
   const signature = fromHex(match[2]!);
   const publicKey = fromHex(match[3]!);
+  // A low-order public key accepts a signature whose scalar is zero for any
+  // message, so nobody needs its private key. An honest signature never has one.
+  if (signature.subarray(32).every((byte) => byte === 0)) return null;
   const time = new TextDecoder().decode(timestamp);
   if (!/^\d+$/.test(time) || Math.abs(Date.now() - Number(time)) > TOKEN_LIFETIME_MS) return null;
   try {

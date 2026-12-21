@@ -18,6 +18,8 @@ const MAX_COMMIT_BATCH_SIZE = 90;
 
 /** A SyncEntity as a client commits it. Absent fields stay undefined. */
 export interface CommitEntity {
+  /** Size of the encoded entity in bytes. */
+  size: number;
   id?: string;
   parentId?: string;
   version?: number;
@@ -86,7 +88,7 @@ function parseMarker(bytes: Uint8Array): ProgressMarker {
 }
 
 function parseEntity(bytes: Uint8Array): CommitEntity {
-  const entity: CommitEntity = {};
+  const entity: CommitEntity = { size: bytes.length };
   const r = new Reader(bytes);
   while (r.next()) {
     if (r.no === 1) entity.id = r.text;

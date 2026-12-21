@@ -70,7 +70,9 @@ npm run deploy
 - 支持服务器不认识的新数据类型。go-sync 遇到时会让整个请求失败（HTTP 500）。
 - 一页更新被某个类型占满时，会告诉客户端其他类型还有更新。
 - 恢复一个已删除的实体时，如果它的标签已被新实体占用，会返回冲突，不会产生重复。
-- 不限制设备数和条目数。go-sync 每条链最多 50 台设备、50,000 个条目，其中历史记录最多 30,000 条。
+- 一次请求最多 500 个条目，单个条目最大 900 KB。Brave 每次最多提交 90 个，正常数据远小于这个大小。
+- 删除标记保留一年后清除。一台设备离线超过一年，就收不到这期间其他设备的删除。
+- 不限制设备数和条目总数。go-sync 每条链最多 50 台设备、50,000 个条目，其中历史记录最多 30,000 条。
 - 没有移植 Prometheus 指标、Sentry，以及 `BLOCKED_CLIENT_IDS` 和 `HIGH_DEVICE_LIMIT_CLIENT_IDS`。
 
 历史记录与 go-sync 一样保留 14 天。
@@ -94,7 +96,10 @@ npm run deploy
 npm run dev        # 在本机 8295 端口启动，不启用白名单
 npm test           # 另开一个终端，对正在运行的服务器做集成测试
 npm run typecheck
+npm run check      # 类型检查，再自己启动服务器跑全部测试（包括白名单）
 ```
+
+每次推送，GitHub Actions 都会运行 `npm run check`。把 Workers Builds 的构建命令也改成 `npm run check`，测试不通过就不会部署。
 
 测试也可以对原版 go-sync 运行：`SYNC_URL=http://127.0.0.1:端口 GO_SYNC=1 npm test`。`test/sync.proto.json` 由 go-sync 仓库里的 `.proto` 文件生成，只供测试使用。
 

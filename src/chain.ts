@@ -28,10 +28,15 @@ const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 const MAX_UPDATES = 500;
 /** Stop adding updates past this size; the client asks again for the rest. */
 const MAX_UPDATES_BYTES = 10 * 1024 * 1024;
+/** Brave sends at most the 90 entries the reply allows, and one marker per data type. */
+const MAX_COMMIT_ENTRIES = 500;
+const MAX_MARKERS = 500;
+/** A row holds 2 MB, and an entity's ID may be stored twice. */
+const MAX_ENTITY_BYTES = 900_000;
 const HISTORY_LIFETIME_SECONDS = 14 * 24 * 60 * 60;
+/** How long a deleted entity is kept, so that devices that were offline learn of the deletion. */
+const TOMBSTONE_LIFETIME_SECONDS = 365 * 24 * 60 * 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** The types that expire. */
-const HISTORY_TYPES = `${DataType.HISTORY}, ${DataType.HISTORY_DELETE_DIRECTIVE}`;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS chain (
@@ -97,6 +102,9 @@ export class SyncChain extends DurableObject<Env> {
       return new Response("Invalid request", { status: 400 });
     }
 
+    if (message.commit.entries.length > MAX_COMMIT_ENTRIES || message.getUpdates.markers.length > MAX_MARKERS) {
+      return new Response("Too many entries", { status: 400 });
+    }
     if (this.loadState().disabled) return reply({ errorCode: ErrorCode.DISABLED_BY_ADMIN });
     try {
       switch (message.contents) {
@@ -116,12 +124,14 @@ export class SyncChain extends DurableObject<Env> {
     }
   }
 
-  /** Deletes expired history. Clients expire their own copies, so they are not told. */
+  /**
+   * Deletes expired history and old tombstones. Clients expire their own
+   * copies of history, so they are not told.
+   */
   override async alarm(): Promise<void> {
-    this.sql.exec(`DELETE FROM entities WHERE data_type IN (${HISTORY_TYPES}) AND expires_at < ?`, unixSeconds());
+    this.sql.exec("DELETE FROM entities WHERE expires_at < ?", unixSeconds());
     const { next } = this.sql
-      .exec<{ next: number | null }>(
-        `SELECT MIN(expires_at) AS next FROM entities WHERE data_type IN (${HISTORY_TYPES})`)
+      .exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM entities")
       .one();
     if (next !== null) await this.ctx.storage.setAlarm(Math.max(next * 1000, Date.now() + DAY_MS));
   }
@@ -206,9 +216,9 @@ export class SyncChain extends DurableObject<Env> {
       }
       this.saveState(state);
     });
-    const [history] = this.sql.exec(`SELECT 1 FROM entities WHERE data_type IN (${HISTORY_TYPES}) LIMIT 1`);
-    if (history && (await this.ctx.storage.getAlarm()) === null) {
-      await this.ctx.storage.setAlarm(Date.now() + HISTORY_LIFETIME_SECONDS * 1000);
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      const [expiring] = this.sql.exec("SELECT 1 FROM entities WHERE expires_at IS NOT NULL LIMIT 1");
+      if (expiring) await this.ctx.storage.setAlarm(Date.now() + HISTORY_LIFETIME_SECONDS * 1000);
     }
     return { commit: body, errorCode: ErrorCode.SUCCESS };
   }
@@ -223,6 +233,7 @@ export class SyncChain extends DurableObject<Env> {
     if (entity.id === undefined || entity.version === undefined || specifics === undefined) {
       return invalid("id_string, version and specifics are required");
     }
+    if (entity.size + (cacheGuid?.length ?? 0) * 3 > MAX_ENTITY_BYTES) return invalid("the entity is too large");
     let dataType: number | undefined;
     try {
       dataType = dataTypeOf(specifics);
@@ -240,6 +251,7 @@ export class SyncChain extends DurableObject<Env> {
     } else if (entity.version === 0 && cacheGuid !== undefined) {
       id = crypto.randomUUID();
     }
+    const tombstoneExpiry = unixSeconds() + TOMBSTONE_LIFETIME_SECONDS;
     const parentId = entity.parentId === undefined ? null : (ids.get(entity.parentId) ?? entity.parentId);
     const [current] = this.sql
       .exec<{ version: number }>("SELECT version FROM entities WHERE id = ?", id);
@@ -247,6 +259,8 @@ export class SyncChain extends DurableObject<Env> {
     // Clients do not track the versions of history, so the last write wins.
     if (isHistory ? current : entity.version !== 0) {
       if (!current || (!isHistory && current.version !== entity.version)) {
+        // What a device deletes may be gone already, like an expired tombstone.
+        if (!current && entity.deleted) return { type: CommitResult.SUCCESS, id, version: entity.version };
         return { type: CommitResult.CONFLICT };
       }
       const mtime = nextMtime(state);
@@ -259,10 +273,12 @@ export class SyncChain extends DurableObject<Env> {
            non_unique_name = COALESCE(?, non_unique_name),
            deleted = COALESCE(?, deleted),
            folder = COALESCE(?, folder),
-           unique_position = COALESCE(?, unique_position)
+           unique_position = COALESCE(?, unique_position),
+           expires_at = CASE WHEN ? THEN expires_at WHEN COALESCE(?, deleted) THEN ? ELSE NULL END
          WHERE id = ? RETURNING id`,
         dataType, mtime, mtime, specifics, parentId, entity.name ?? null, entity.nonUniqueName ?? null,
-        flag(entity.deleted), flag(entity.folder), entity.uniquePosition ?? null, id);
+        flag(entity.deleted), flag(entity.folder), entity.uniquePosition ?? null,
+        Number(expires), flag(entity.deleted), tombstoneExpiry, id);
       if (!updated) return { type: CommitResult.CONFLICT };
       return { type: CommitResult.SUCCESS, id, version: mtime };
     }
@@ -277,7 +293,8 @@ export class SyncChain extends DurableObject<Env> {
       id, dataType, parentId, mtime, mtime, entity.ctime ?? mtime, entity.name ?? null,
       entity.nonUniqueName ?? null, entity.serverTag ?? null, clientTag ?? null, Number(entity.deleted ?? false),
       cacheGuid ?? null, cacheGuid === undefined ? null : entity.id, specifics, Number(entity.folder ?? false),
-      entity.uniquePosition ?? null, expires ? unixSeconds() + HISTORY_LIFETIME_SECONDS : null);
+      entity.uniquePosition ?? null,
+      expires ? unixSeconds() + HISTORY_LIFETIME_SECONDS : entity.deleted ? tombstoneExpiry : null);
     if (!inserted) return { type: CommitResult.CONFLICT, error: "The entity already exists" };
     if (cacheGuid !== undefined) ids.set(entity.id, id);
     return { type: CommitResult.SUCCESS, id, version: mtime };
