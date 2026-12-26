@@ -1,4 +1,4 @@
-// 启动两个本地服务器（一个不设白名单，一个只允许一条同步链），然后运行全部测试。
+// 启动三个本地服务器（对所有人开放、只允许一条同步链、白名单为空），然后运行全部测试。
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -31,15 +31,17 @@ async function ready(url) {
 
 let code = 1;
 try {
-  const open = start(8295, "");
+  const open = start(8295, "*");
   const closed = start(8296, id);
-  await Promise.all([ready(open), ready(closed)]);
+  const empty = start(8297, "");
+  await Promise.all([ready(open), ready(closed), ready(empty)]);
   const test = spawn(process.execPath, ["--test", "test/sync.test.mjs"], {
     stdio: "inherit",
     env: {
       ...process.env,
       SYNC_URL: open,
       ALLOWLIST_URL: closed,
+      EMPTY_ALLOWLIST_URL: empty,
       ALLOWLIST_KEY: keys.privateKey.export({ format: "pem", type: "pkcs8" }),
     },
   });

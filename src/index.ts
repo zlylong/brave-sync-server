@@ -31,7 +31,12 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
+/**
+ * The list holds chain IDs separated by commas, or `*` to let every chain in.
+ * An empty or missing list lets none in, so that a slip in the configuration
+ * does not open the server.
+ */
 function isAllowed(clientId: string, list = ""): boolean {
-  const allowed = list.split(",").map((id) => id.trim().toLowerCase()).filter(Boolean);
-  return allowed.length === 0 || allowed.includes(clientId);
+  const allowed = list.split(",").map((id) => id.trim().toLowerCase());
+  return allowed.includes("*") || allowed.includes(clientId);
 }

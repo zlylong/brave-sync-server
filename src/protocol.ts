@@ -15,6 +15,9 @@ export const DataType = {
 const STORE_BIRTHDAY = "1";
 const POLL_INTERVAL_SECONDS = 30;
 const MAX_COMMIT_BATCH_SIZE = 90;
+/** Brave sends at most the 90 entries the reply allows, and one marker per data type. */
+const MAX_COMMIT_ENTRIES = 500;
+const MAX_MARKERS = 500;
 
 /** A SyncEntity as a client commits it. Absent fields stay undefined. */
 export interface CommitEntity {
@@ -63,8 +66,11 @@ export function parseClientMessage(bytes: Uint8Array): ClientMessage {
 function parseCommit(bytes: Uint8Array, commit: ClientMessage["commit"]): void {
   const r = new Reader(bytes);
   while (r.next()) {
-    if (r.no === 1) commit.entries.push(parseEntity(r.bytes));
-    else if (r.no === 2) commit.cacheGuid = r.text;
+    if (r.no === 1) {
+      // Checked while reading, before the entries of a huge request fill the memory.
+      if (commit.entries.length >= MAX_COMMIT_ENTRIES) throw new WireError("too many entries");
+      commit.entries.push(parseEntity(r.bytes));
+    } else if (r.no === 2) commit.cacheGuid = r.text;
   }
 }
 
@@ -72,8 +78,10 @@ function parseGetUpdates(bytes: Uint8Array, getUpdates: ClientMessage["getUpdate
   const r = new Reader(bytes);
   while (r.next()) {
     if (r.no === 3) getUpdates.fetchFolders = r.num !== 0;
-    else if (r.no === 6) getUpdates.markers.push(parseMarker(r.bytes));
-    else if (r.no === 9) getUpdates.origin = r.num;
+    else if (r.no === 6) {
+      if (getUpdates.markers.length >= MAX_MARKERS) throw new WireError("too many progress markers");
+      getUpdates.markers.push(parseMarker(r.bytes));
+    } else if (r.no === 9) getUpdates.origin = r.num;
   }
 }
 

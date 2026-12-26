@@ -10,7 +10,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SyncChain"] }],
   "observability": { "enabled": true },
   "vars": {
-    // 允许使用本服务器的同步链 ID，用逗号分隔。留空表示任何人都能用。
-    "ALLOWED_CLIENT_IDS": ""
+    // 允许使用本服务器的同步链 ID，用逗号分隔。写 "*" 表示任何人都能用，留空则谁都不能用。
+    "ALLOWED_CLIENT_IDS": "*"
   }
 }

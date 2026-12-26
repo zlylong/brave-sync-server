@@ -4,7 +4,7 @@
   "type": "module",
   "license": "MPL-2.0",
   "scripts": {
-    "dev": "wrangler dev --port 8295 --var ALLOWED_CLIENT_IDS:",
+    "dev": "wrangler dev --port 8295 --var \"ALLOWED_CLIENT_IDS:*\"",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit && node test/check.mjs",

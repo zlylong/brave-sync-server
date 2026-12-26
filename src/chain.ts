@@ -28,9 +28,6 @@ const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 const MAX_UPDATES = 500;
 /** Stop adding updates past this size; the client asks again for the rest. */
 const MAX_UPDATES_BYTES = 10 * 1024 * 1024;
-/** Brave sends at most the 90 entries the reply allows, and one marker per data type. */
-const MAX_COMMIT_ENTRIES = 500;
-const MAX_MARKERS = 500;
 /** A row holds 2 MB, and an entity's ID may be stored twice. */
 const MAX_ENTITY_BYTES = 900_000;
 const HISTORY_LIFETIME_SECONDS = 14 * 24 * 60 * 60;
@@ -78,6 +75,9 @@ type ChainState = {
   last_mtime: number;
 };
 
+/** The result of one entry, and whether what it stored expires and so needs the alarm. */
+type StoredResult = EntryResult & { expires?: boolean };
+
 /**
  * Holds the data of one sync chain. A request first reads its body and then
  * runs synchronously, so it sees and changes the chain atomically.
@@ -102,9 +102,6 @@ export class SyncChain extends DurableObject<Env> {
       return new Response("Invalid request", { status: 400 });
     }
 
-    if (message.commit.entries.length > MAX_COMMIT_ENTRIES || message.getUpdates.markers.length > MAX_MARKERS) {
-      return new Response("Too many entries", { status: 400 });
-    }
     if (this.loadState().disabled) return reply({ errorCode: ErrorCode.DISABLED_BY_ADMIN });
     try {
       switch (message.contents) {
@@ -206,19 +203,22 @@ export class SyncChain extends DurableObject<Env> {
 
   private async commit(request: ClientMessage["commit"]): Promise<ServerMessage> {
     const body = new Writer();
+    let expiring = false;
     this.ctx.storage.transactionSync(() => {
       const state = this.loadState();
       // Maps the IDs the client made up to the IDs assigned here, because an
       // entry may name an earlier one as its parent.
       const ids = new Map<string, string>();
       for (const entity of request.entries) {
-        body.group(1, encodeEntryResult(this.commitEntity(entity, request.cacheGuid, state, ids)));
+        const result = this.commitEntity(entity, request.cacheGuid, state, ids);
+        expiring ||= result.expires === true;
+        body.group(1, encodeEntryResult(result));
       }
       this.saveState(state);
     });
-    if ((await this.ctx.storage.getAlarm()) === null) {
-      const [expiring] = this.sql.exec("SELECT 1 FROM entities WHERE expires_at IS NOT NULL LIMIT 1");
-      if (expiring) await this.ctx.storage.setAlarm(Date.now() + HISTORY_LIFETIME_SECONDS * 1000);
+    // The alarm then keeps itself going for as long as something is left to expire.
+    if (expiring && (await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + HISTORY_LIFETIME_SECONDS * 1000);
     }
     return { commit: body, errorCode: ErrorCode.SUCCESS };
   }
@@ -228,7 +228,7 @@ export class SyncChain extends DurableObject<Env> {
     cacheGuid: string | undefined,
     state: ChainState,
     ids: Map<string, string>,
-  ): EntryResult {
+  ): StoredResult {
     const { specifics, clientTag } = entity;
     if (entity.id === undefined || entity.version === undefined || specifics === undefined) {
       return invalid("id_string, version and specifics are required");
@@ -264,7 +264,7 @@ export class SyncChain extends DurableObject<Env> {
         return { type: CommitResult.CONFLICT };
       }
       const mtime = nextMtime(state);
-      const [updated] = this.sql.exec(
+      const [updated] = this.sql.exec<{ expires_at: number | null }>(
         // Ignored if it would revive a tag that another entity uses by now.
         `UPDATE OR IGNORE entities SET
            data_type = ?, version = ?, mtime = ?, specifics = ?,
@@ -275,21 +275,21 @@ export class SyncChain extends DurableObject<Env> {
            folder = COALESCE(?, folder),
            unique_position = COALESCE(?, unique_position),
            expires_at = CASE WHEN ? THEN expires_at WHEN COALESCE(?, deleted) THEN ? ELSE NULL END
-         WHERE id = ? RETURNING id`,
+         WHERE id = ? RETURNING expires_at`,
         dataType, mtime, mtime, specifics, parentId, entity.name ?? null, entity.nonUniqueName ?? null,
         flag(entity.deleted), flag(entity.folder), entity.uniquePosition ?? null,
         Number(expires), flag(entity.deleted), tombstoneExpiry, id);
       if (!updated) return { type: CommitResult.CONFLICT };
-      return { type: CommitResult.SUCCESS, id, version: mtime };
+      return { type: CommitResult.SUCCESS, id, version: mtime, expires: updated.expires_at !== null };
     }
 
     const mtime = nextMtime(state);
-    const [inserted] = this.sql.exec(
+    const [inserted] = this.sql.exec<{ expires_at: number | null }>(
       `INSERT OR IGNORE INTO entities (
          id, data_type, parent_id, version, mtime, ctime, name, non_unique_name, server_tag, client_tag,
          deleted, originator_cache_guid, originator_client_item_id, specifics, folder, unique_position,
          expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING expires_at`,
       id, dataType, parentId, mtime, mtime, entity.ctime ?? mtime, entity.name ?? null,
       entity.nonUniqueName ?? null, entity.serverTag ?? null, clientTag ?? null, Number(entity.deleted ?? false),
       cacheGuid ?? null, cacheGuid === undefined ? null : entity.id, specifics, Number(entity.folder ?? false),
@@ -297,7 +297,7 @@ export class SyncChain extends DurableObject<Env> {
       expires ? unixSeconds() + HISTORY_LIFETIME_SECONDS : entity.deleted ? tombstoneExpiry : null);
     if (!inserted) return { type: CommitResult.CONFLICT, error: "The entity already exists" };
     if (cacheGuid !== undefined) ids.set(entity.id, id);
-    return { type: CommitResult.SUCCESS, id, version: mtime };
+    return { type: CommitResult.SUCCESS, id, version: mtime, expires: inserted.expires_at !== null };
   }
 
   /** Deletes the chain's data for good. Its devices can only start a new chain. */

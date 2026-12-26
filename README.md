@@ -52,13 +52,15 @@ npm run deploy
 
 ## 只允许自己使用
 
-默认情况下，知道地址的人都能在你的服务器上创建同步链，占用你的额度（但读不到你的数据）。要限制使用：
+`wrangler.jsonc` 里的 `ALLOWED_CLIENT_IDS` 决定谁能使用服务器。默认值是 `*`：知道地址的人都能在你的服务器上创建同步链，占用你的额度（但读不到你的数据）。要限制使用：
 
 1. 在任意一台已加入同步链的设备上打开 `brave://sync-internals`，找到 **Username**。去掉中间的空格和末尾的 ` @brave.com`，剩下的 64 个字符就是同步链 ID。
-2. 把这个 ID 填进 `wrangler.jsonc` 的 `ALLOWED_CLIENT_IDS`，多个 ID 用逗号分隔。
+2. 用这个 ID 替换 `ALLOWED_CLIENT_IDS` 里的 `*`，多个 ID 用逗号分隔。
 3. 再次运行 `npm run deploy`，或推送到 `main` 自动部署。
 
 **不要填同一页的 Sync Client ID。** 它是单台设备的编号，每台都不同；填了它，所有设备都会被拒绝。
+
+**不要把它留空。** 留空或漏掉这个变量时，服务器会拒绝所有人，这样配置写错也不会意外开放。
 
 也可以在 Cloudflare 控制台里修改变量 `ALLOWED_CLIENT_IDS` 并部署。之后每次部署（包括自动部署）都会用 `wrangler.jsonc` 里的值覆盖控制台里的，所以也要把 ID 写进 `wrangler.jsonc`。
 
@@ -93,7 +95,7 @@ npm run deploy
 ## 开发
 
 ```
-npm run dev        # 在本机 8295 端口启动，不启用白名单
+npm run dev        # 在本机 8295 端口启动，对所有同步链开放
 npm test           # 另开一个终端，对正在运行的服务器做集成测试
 npm run typecheck
 npm run check      # 类型检查，再自己启动服务器跑全部测试（包括白名单）

@@ -1,7 +1,9 @@
 // 针对正在运行的服务器做集成测试。先执行 npm run dev，再执行 npm test。
 // SYNC_URL 也可以指向原版 go-sync（同时设置 GO_SYNC=1），用来对照两者的行为。
 import assert from "node:assert/strict";
-import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import {
+  createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign,
+} from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -123,16 +125,46 @@ test("rejects requests without a valid token", async () => {
   const other = generateKeyPairSync("ed25519");
   const forged = makeToken({ publicKey: keys.publicKey, privateKey: other.privateKey });
   const day = 24 * 60 * 60 * 1000;
-  // 低阶公钥配上标量为零的签名，不需要私钥。
-  const identity = Buffer.alloc(32);
-  identity[0] = 1;
-  const keyless = [Buffer.from(String(Date.now())), Buffer.concat([identity, Buffer.alloc(32)]), identity];
   for (const Authorization of [
-    `Bearer ${Buffer.from(keyless.map((part) => part.toString("hex")).join("|")).toString("base64")}`,
     "", "Bearer ", "Bearer !!!", `Basic ${makeToken(keys)}`, `Bearer ${forged}`,
     `Bearer ${makeToken(keys, Date.now() - day - 60_000)}`, `Bearer ${makeToken(keys, Date.now() + day + 60_000)}`,
   ]) {
     assert.equal((await post(new Uint8Array(1), { Authorization })).status, 401, Authorization);
+  }
+});
+
+// 八个低阶点的全部编码，包括 y 没有约减（y = p、p + 1）和多带符号位的写法。
+const LOW_ORDER_KEYS = [
+  "01" + "00".repeat(31), "01" + "00".repeat(30) + "80", "ee" + "ff".repeat(30) + "7f", "ee" + "ff".repeat(31),
+  "ec" + "ff".repeat(30) + "7f", "ec" + "ff".repeat(31),
+  "00".repeat(32), "00".repeat(31) + "80", "ed" + "ff".repeat(30) + "7f", "ed" + "ff".repeat(31),
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+];
+
+/**
+ * 不用私钥，为低阶公钥 A 造一个签名有效的令牌：只要 H(R‖A‖M) 是 8 的倍数，
+ * (R, S) =（基点, 1）就是 M 的有效签名。换几个时间戳就能碰上。
+ */
+function forgeToken(publicKey) {
+  const order = 2n ** 252n + 27742317777372353535851937790883648493n;
+  const basePoint = Buffer.from("58" + "66".repeat(31), "hex");
+  const one = Buffer.from("01" + "00".repeat(31), "hex");
+  for (let time = Date.now(); ; time--) {
+    const message = Buffer.from(String(time));
+    const hash = createHash("sha512").update(basePoint).update(publicKey).update(message).digest();
+    if ((BigInt(`0x${hash.reverse().toString("hex")}`) % order) % 8n !== 0n) continue;
+    const parts = [message, Buffer.concat([basePoint, one]), publicKey];
+    return Buffer.from(parts.map((part) => part.toString("hex")).join("|")).toString("base64");
+  }
+}
+
+test("rejects public keys that need no private key", workerOnly, async () => {
+  for (const key of LOW_ORDER_KEYS) {
+    const Authorization = `Bearer ${forgeToken(Buffer.from(key, "hex"))}`;
+    assert.equal((await post(new Uint8Array(1), { Authorization })).status, 401, key);
   }
 });
 
@@ -337,17 +369,19 @@ test("accepts the deletion of an entity that is gone", workerOnly, async () => {
   assert.equal((await new Chain().commit([gone]))[0].responseType, SUCCESS);
 });
 
-// npm run check 会另外启动一个开了白名单的服务器，并设置这两个变量。
-const allowlist = { skip: process.env.ALLOWLIST_URL ? false : "needs a server with an allowlist" };
+// npm run check 会另外启动两个服务器，一个白名单里只有一条链，一个白名单为空，并设置这三个变量。
+const allowlist = { skip: process.env.ALLOWLIST_URL ? false : "needs servers with an allowlist" };
 test("serves only the chains on the allowlist", allowlist, async () => {
-  const request = (keys) => fetch(`${process.env.ALLOWLIST_URL}/v2/command/`, {
+  const request = (url, keys) => fetch(`${url}/v2/command/`, {
     method: "POST",
     headers: { Authorization: `Bearer ${makeToken(keys)}` },
     body: Request.encode(Request.fromObject({ share: "", messageContents: 2, getUpdates: {} })).finish(),
   });
   const privateKey = createPrivateKey(process.env.ALLOWLIST_KEY);
-  assert.equal((await request({ privateKey, publicKey: createPublicKey(privateKey) })).status, 200);
-  assert.equal((await request(generateKeyPairSync("ed25519"))).status, 401);
+  const listed = { privateKey, publicKey: createPublicKey(privateKey) };
+  assert.equal((await request(process.env.ALLOWLIST_URL, listed)).status, 200);
+  assert.equal((await request(process.env.ALLOWLIST_URL, generateKeyPairSync("ed25519"))).status, 401);
+  assert.equal((await request(process.env.EMPTY_ALLOWLIST_URL, listed)).status, 401, "an empty list lets nobody in");
 });
 
 test("stores data types it does not know", workerOnly, async () => {
